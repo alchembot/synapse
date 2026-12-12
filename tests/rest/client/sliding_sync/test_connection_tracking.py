@@ -25,7 +25,9 @@ from synapse.handlers.sliding_sync import room_lists
 from synapse.rest.client import login, room, sync
 from synapse.server import HomeServer
 from synapse.storage.databases.main.sliding_sync import CONNECTION_EXPIRY
+from synapse.types import JsonDict
 from synapse.util.clock import Clock
+from synapse.util.duration import Duration
 
 from tests.rest.client.sliding_sync.test_sliding_sync import SlidingSyncBase
 
@@ -503,3 +505,93 @@ class SlidingSyncConnectionTrackingTestCase(SlidingSyncBase):
         channel = self.make_sync_request(sync_body, since=from_token, tok=user1_tok)
         self.assertEqual(channel.code, 400)
         self.assertEqual(channel.json_body["errcode"], Codes.UNKNOWN_POS)
+
+    def _sub(self, *room_ids: str) -> JsonDict:
+        return {
+            "room_subscriptions": {
+                room_id: {"required_state": [], "timeline_limit": 20}
+                for room_id in room_ids
+            }
+        }
+
+    def test_room_subscription_resent_on_retry_with_new_subscriptions(self) -> None:
+        """
+        A client that drops a response and retries from the same `pos` with an
+        updated set of room subscriptions must get the initial data again for
+        rooms that were only in the dropped response.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        room_id1 = self.helper.create_room_as(user1_id, tok=user1_tok)
+        room_id2 = self.helper.create_room_as(user1_id, tok=user1_tok)
+        room_id3 = self.helper.create_room_as(user1_id, tok=user1_tok)
+        for room_id in (room_id1, room_id2, room_id3):
+            self.helper.send(room_id, "msg", tok=user1_tok)
+
+        _, from_token = self.do_sync(self._sub(room_id1), tok=user1_tok)
+
+        # The response to this request is dropped by the client.
+        response_body, _ = self.do_sync(
+            self._sub(room_id1, room_id2), since=from_token, tok=user1_tok
+        )
+        self.assertIn(room_id2, response_body["rooms"])
+
+        # Retry from the same `pos` with one more subscription.
+        response_body, _ = self.do_sync(
+            self._sub(room_id1, room_id2, room_id3), since=from_token, tok=user1_tok
+        )
+        self.assertCountEqual(
+            response_body["rooms"].keys(), {room_id2, room_id3}, response_body["rooms"]
+        )
+        self.assertEqual(response_body["rooms"][room_id2]["initial"], True)
+        self.assertGreater(len(response_body["rooms"][room_id2]["timeline"]), 0)
+
+    def test_room_subscription_resent_on_concurrent_retry(self) -> None:
+        """
+        As above, but the dropped request is still in flight on the server
+        (waiting for new events) when the retry from the same `pos` arrives.
+        """
+        user1_id = self.register_user("user1", "pass")
+        user1_tok = self.login(user1_id, "pass")
+
+        room_id1 = self.helper.create_room_as(user1_id, tok=user1_tok)
+        room_id2 = self.helper.create_room_as(user1_id, tok=user1_tok)
+        self.helper.send(room_id1, "msg", tok=user1_tok)
+        self.helper.send(room_id2, "msg", tok=user1_tok)
+
+        _, from_token = self.do_sync(self._sub(room_id1), tok=user1_tok)
+
+        # A long-poll with nothing new, abandoned by the client.
+        dropped = self.make_sync_request(
+            self._sub(room_id1),
+            since=from_token,
+            tok=user1_tok,
+            timeout=Duration(seconds=10),
+            await_result=False,
+        )
+        # The retry from the same `pos`, with a new subscription.
+        retry = self.make_sync_request(
+            self._sub(room_id1, room_id2),
+            since=from_token,
+            tok=user1_tok,
+            timeout=Duration(seconds=10),
+            await_result=False,
+        )
+        self.assertFalse(dropped.is_finished())
+        # A new event wakes the abandoned request too.
+        self.helper.send(room_id1, "msg2", tok=user1_tok)
+        dropped.await_result(timeout_ms=15000)
+        retry.await_result(timeout_ms=15000)
+
+        self.assertEqual(retry.code, 200, retry.json_body)
+        rooms = retry.json_body["rooms"]
+        self.assertIn(room_id2, rooms, rooms)
+        self.assertEqual(rooms[room_id2]["initial"], True)
+        self.assertGreater(len(rooms[room_id2]["timeline"]), 0)
+
+        # Continuing from the retry's `pos` works and does not resend room2.
+        response_body, _ = self.do_sync(
+            self._sub(room_id1, room_id2), since=retry.json_body["pos"], tok=user1_tok
+        )
+        self.assertNotIn(room_id2, response_body.get("rooms", {}))
