@@ -26,7 +26,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from twisted.internet.defer import Deferred
 from twisted.internet.testing import MemoryReactor
 
-from synapse.api.constants import EventTypes
+from synapse.api.constants import EventTypes, Membership
 from synapse.api.errors import (
     AuthError,
     Codes,
@@ -36,6 +36,7 @@ from synapse.api.errors import (
 )
 from synapse.api.room_versions import RoomVersions
 from synapse.events import EventBase
+from synapse.events.snapshot import EventContext
 from synapse.federation.federation_client import SendJoinResult
 from synapse.rest import admin
 from synapse.rest.client import login, room
@@ -398,6 +399,86 @@ class FederationTestCase(unittest.FederatingHomeserverTestCase):
             ),
             exc=LimitExceededError,
         )
+
+    def test_invite_after_knock_has_knock_as_prev_content(self) -> None:
+        """When a remote room accepts a local user's knock by inviting them, the
+        invite we store should carry the knock it replaces as `prev_content` and
+        `prev_sender`, so that a client can tell an accepted knock from a plain
+        invite.
+        """
+        other_server = "otherserver"
+        other_user = "@otheruser:" + other_server
+        user_id = self.register_user("kermit", "test")
+        room_version = RoomVersions.V10
+        room_id = "!remote:" + other_server
+
+        # The local user has knocked on a remote room we are not in. Persist the
+        # knock as an out-of-band membership, as `do_knock` does.
+        self.get_success(
+            self.store.maybe_store_room_on_outlier_membership(
+                room_id=room_id, room_version=room_version
+            )
+        )
+        knock_event = make_test_pdu_event(
+            {
+                "type": EventTypes.Member,
+                "content": {"membership": Membership.KNOCK},
+                "room_id": room_id,
+                "sender": user_id,
+                "state_key": user_id,
+                "depth": 10,
+                "prev_events": [],
+                "auth_events": [],
+                "origin_server_ts": self.clock.time_msec(),
+            },
+            room_version,
+        )
+        knock_event.internal_metadata.outlier = True
+        knock_event.internal_metadata.out_of_band_membership = True
+        self.get_success(
+            self.hs.get_federation_event_handler().persist_events_and_notify(
+                room_id,
+                [
+                    (
+                        knock_event,
+                        EventContext.for_outlier(self.hs.get_storage_controllers()),
+                    )
+                ],
+            )
+        )
+
+        # The remote room accepts the knock by inviting the user.
+        invite_event = make_test_pdu_event(
+            {
+                "type": EventTypes.Member,
+                "content": {"membership": Membership.INVITE},
+                "room_id": room_id,
+                "sender": other_user,
+                "state_key": user_id,
+                "depth": 11,
+                "prev_events": [],
+                "auth_events": [knock_event.event_id],
+                "origin_server_ts": self.clock.time_msec(),
+            },
+            room_version,
+        )
+        self.get_success(
+            self.handler.on_invite_request(
+                origin=other_server,
+                event=invite_event,
+                room_version=room_version,
+            )
+        )
+
+        stored_invite = self.get_success(
+            self.store.get_event(invite_event.event_id, get_prev_content=True)
+        )
+        self.assertEqual(
+            stored_invite.unsigned.get("prev_content", {}).get("membership"),
+            Membership.KNOCK,
+            f"unsigned of the stored invite: {stored_invite.unsigned.for_event()}",
+        )
+        self.assertEqual(stored_invite.unsigned.get("prev_sender"), user_id)
 
     def _build_and_send_join_event(
         self, other_server: str, other_user: str, room_id: str
