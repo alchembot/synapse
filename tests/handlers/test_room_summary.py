@@ -43,6 +43,7 @@ from synapse.rest.client import login, room
 from synapse.server import HomeServer
 from synapse.types import JsonDict, UserID, create_requester
 from synapse.util.clock import Clock
+from synapse.util.duration import Duration
 
 from tests import unittest
 from tests.test_utils.event_builders import make_test_event
@@ -1086,6 +1087,57 @@ class SpaceSummaryTestCase(unittest.HomeserverTestCase):
                 self.handler.get_room_hierarchy(create_requester(self.user), self.space)
             )
         self._assert_hierarchy(result, expected)
+
+    def test_fed_subspaces_fetched_concurrently(self) -> None:
+        """
+        Remote subspaces are independent of each other, so the federation requests
+        that summarise them should overlap rather than each waiting for the last.
+        """
+        fed_hostname = self.hs.hostname + "2"
+        fed_subspaces = [f"#space{i}:{fed_hostname}" for i in range(5)]
+        for fed_subspace in fed_subspaces:
+            self._add_child(self.space, fed_subspace, self.token, via=[fed_hostname])
+
+        in_flight = 0
+        max_in_flight = 0
+
+        async def get_room_hierarchy(
+            _self: TransportLayerClient,
+            destination: str,
+            room_id: str,
+            suggested_only: bool,
+        ) -> JsonDict:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            # The remote server takes a second to respond.
+            await self.hs.get_clock().sleep(Duration(seconds=1))
+            in_flight -= 1
+            return {
+                "room": {
+                    "room_id": room_id,
+                    "world_readable": True,
+                    "room_type": RoomTypes.SPACE,
+                },
+                "children": [],
+                "inaccessible_children": [],
+            }
+
+        with mock.patch(
+            "synapse.federation.transport.client.TransportLayerClient.get_room_hierarchy",
+            new=get_room_hierarchy,
+        ):
+            # Run it in the background so that the reactor can be advanced past the
+            # remote server's response times.
+            result_d = ensureDeferred(
+                self.handler.get_room_hierarchy(create_requester(self.user), self.space)
+            )
+            self.pump(by=1)
+            result = self.get_success(result_d)
+
+        # The root, its local room and all of the remote subspaces.
+        self.assertEqual(len(result["rooms"]), 2 + len(fed_subspaces))
+        self.assertGreater(max_in_flight, 1)
 
     def test_fed_caching(self) -> None:
         """
