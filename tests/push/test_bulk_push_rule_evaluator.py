@@ -768,6 +768,31 @@ class TestBulkPushRuleEvaluator(HomeserverTestCase):
         )
         return {rule.rule_id for rule, _ in filtered_push_rules.rules()}
 
+    @override_config({"experimental_features": {"msc4505_enabled": True}})
+    def test_msc4505_live_location_share_start_notifies(self) -> None:
+        """Starting a live location share notifies the other members, stopping one does not."""
+        bob = self.register_user("bob", "pass")
+        self.helper.join(self.room_id, bob, tok=self.login(bob, "pass"))
+
+        def notified_users(live: bool) -> list[str]:
+            event_id = self.helper.send_state(
+                self.room_id,
+                "org.matrix.msc3672.beacon_info",
+                {"live": live, "timeout": 60_000},
+                tok=self.token,
+                state_key=self.alice,
+            )["event_id"]
+            return self.get_success(
+                self.hs.get_datastores().main.db_pool.simple_select_onecol(
+                    table="event_push_actions",
+                    keyvalues={"event_id": event_id, "notif": 1},
+                    retcol="user_id",
+                )
+            )
+
+        self.assertEqual(notified_users(live=True), [bob])
+        self.assertEqual(notified_users(live=False), [])
+
     def test_msc4075_rules_omitted_when_disabled(self) -> None:
         """The MSC4075 base rules should be filtered out unless the feature is enabled."""
         rule_ids = self._get_rule_ids()
